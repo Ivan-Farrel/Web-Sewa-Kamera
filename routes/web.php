@@ -6,6 +6,7 @@ use App\Http\Controllers\BookingController;
 use App\Http\Controllers\CatalogController;
 use App\Http\Controllers\KycController;
 use App\Http\Controllers\ProductController;
+use App\Http\Controllers\RekberController;
 use App\Http\Controllers\VendorController;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
@@ -26,12 +27,14 @@ Route::get('/products', [CatalogController::class, 'index'])->name('products.ind
 Route::get('/products/detail', [CatalogController::class, 'show']);
 Route::get('/products/{id}', [CatalogController::class, 'show'])->name('products.show');
 
-// ==================== SEWA / BOOKING (TAMU & MEMBER) ====================
+// ==================== SEWA / BOOKING & REKBER (TAMU & MEMBER) ====================
 Route::get('/bookings/create', [BookingController::class, 'create'])->name('bookings.create');
 Route::post('/bookings', [BookingController::class, 'store'])->name('bookings.store');
 Route::get('/bookings/success/{code}', [BookingController::class, 'success'])->name('bookings.success');
-Route::post('/bookings/{code}/pay', [BookingController::class, 'simulatePayment'])->name('bookings.pay');
-Route::post('/bookings/{code}/complete', [BookingController::class, 'completeRental'])->name('bookings.complete');
+
+Route::get('/rekber/{code}', [RekberController::class, 'show'])->name('rekber.show');
+Route::get('/bookings/{code}/invoice', [RekberController::class, 'invoice'])->name('bookings.invoice');
+Route::post('/bookings/{code}/pay', [RekberController::class, 'pay'])->name('bookings.pay');
 
 // ==================== AREA LOGIN KHUSUS (PELANGGAN, MITRA, ADMIN) ====================
 Route::middleware('auth')->group(function () {
@@ -48,6 +51,10 @@ Route::middleware('auth')->group(function () {
     })->name('dashboard');
 
     Route::get('/customer', [BookingController::class, 'dashboard'])->name('camhub.dashboard-pelanggan');
+
+    // KONTROL REKBER (MITRA & ADMIN)
+    Route::post('/bookings/{code}/handover', [RekberController::class, 'handover'])->name('bookings.handover');
+    Route::post('/bookings/{code}/complete', [RekberController::class, 'complete'])->name('bookings.complete');
 
     // DASHBOARD MITRA (C2C Sewa/Jual & C2B Titip Jual)
     Route::get('/vendor', [VendorController::class, 'index'])->name('vendor.dashboard');

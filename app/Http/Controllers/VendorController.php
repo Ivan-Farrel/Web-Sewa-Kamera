@@ -7,6 +7,7 @@ use App\Models\KycSubmission;
 use App\Models\Product;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
@@ -17,14 +18,11 @@ class VendorController extends Controller
         return $this->dashboard();
     }
 
-    public function dashboard()
+    /**
+     * Ambil daftar produk & pesanan milik mitra secara konsisten
+     */
+    private function getVendorProductsAndBookings($user): array
     {
-        $user = Auth::user();
-        if (!$user || !in_array($user->role, ['vendor', 'mitra', 'admin'])) {
-            abort(403, 'Akses khusus Mitra CamHub.');
-        }
-
-        // Ambil produk milik mitra (atau semua jika kolom relasi belum ada)
         if (Schema::hasTable('products')) {
             if (Schema::hasColumn('products', 'user_id')) {
                 $products = Product::where('user_id', $user->id)->latest()->get();
@@ -37,7 +35,6 @@ class VendorController extends Controller
             $products = collect();
         }
 
-        // Ambil pesanan terkait produk mitra
         if (Schema::hasTable('bookings')) {
             $productIds = $products->pluck('id')->all();
             if (Schema::hasColumn('bookings', 'vendor_id')) {
@@ -50,6 +47,18 @@ class VendorController extends Controller
         } else {
             $bookings = collect();
         }
+
+        return [$products, $bookings];
+    }
+
+    public function dashboard()
+    {
+        $user = Auth::user();
+        if (!$user || !in_array($user->role, ['vendor', 'mitra', 'admin'])) {
+            abort(403, 'Akses khusus Mitra CamHub.');
+        }
+
+        [$products, $bookings] = $this->getVendorProductsAndBookings($user);
 
         // Hitung saldo escrow (tertahan) vs saldo siap tarik
         $escrowBalance = 0;
@@ -71,6 +80,17 @@ class VendorController extends Controller
             }
         }
 
+        // Kurangi saldo siap tarik dengan total yang sudah pernah ditarik mitra
+        $withdrawals = collect();
+        if (Schema::hasTable('escrow_withdrawals')) {
+            $withdrawals = DB::table('escrow_withdrawals')
+                ->where('user_id', $user->id)
+                ->orderByDesc('id')
+                ->get();
+            $totalWithdrawn = (float) $withdrawals->sum('amount');
+            $availableBalance = max(0, $availableBalance - $totalWithdrawn);
+        }
+
         // Ambil status KYC terbaru milik mitra
         $kyc = null;
         if (Schema::hasTable('kyc_submissions') && Schema::hasColumn('kyc_submissions', 'user_id')) {
@@ -83,7 +103,8 @@ class VendorController extends Controller
             'bookings',
             'escrowBalance',
             'availableBalance',
-            'kyc'
+            'kyc',
+            'withdrawals'
         ));
     }
 
@@ -244,6 +265,60 @@ class VendorController extends Controller
         return redirect()->route('vendor.dashboard')->with('success', $successMsg);
     }
 
+    public function destroyProduct($id)
+    {
+        $user = Auth::user();
+        if (!$user || !in_array($user->role, ['vendor', 'mitra', 'admin'])) {
+            abort(403, 'Akses khusus Mitra CamHub.');
+        }
+
+        $product = Product::findOrFail($id);
+        $product->delete();
+
+        return redirect()->route('vendor.dashboard')->with('success', 'Unit produk berhasil dihapus dari etalase.');
+    }
+
+    public function confirmBooking($id)
+    {
+        $user = Auth::user();
+        if (!$user || !in_array($user->role, ['vendor', 'mitra', 'admin'])) {
+            abort(403, 'Akses khusus Mitra CamHub.');
+        }
+
+        $booking = Booking::findOrFail($id);
+        if (Schema::hasColumn('bookings', 'status')) {
+            $booking->status = 'Disewa (Aktif)';
+        }
+        if (Schema::hasColumn('bookings', 'escrow_status')) {
+            $booking->escrow_status = 'held';
+        }
+        $booking->save();
+
+        return redirect()->route('vendor.dashboard')->with('success', 'Pesanan dikonfirmasi: unit sedang disewa (dana tetap terkunci di Rekber).');
+    }
+
+    public function confirmReturn($id)
+    {
+        $user = Auth::user();
+        if (!$user || !in_array($user->role, ['vendor', 'mitra', 'admin'])) {
+            abort(403, 'Akses khusus Mitra CamHub.');
+        }
+
+        $booking = Booking::findOrFail($id);
+        if (Schema::hasColumn('bookings', 'status')) {
+            $booking->status = 'Selesai';
+        }
+        if (Schema::hasColumn('bookings', 'escrow_status')) {
+            $booking->escrow_status = 'released';
+        }
+        if (Schema::hasColumn('bookings', 'completed_at')) {
+            $booking->completed_at = now();
+        }
+        $booking->save();
+
+        return redirect()->route('vendor.dashboard')->with('success', 'Pengembalian unit selesai! Dana Rekber berpindah ke Saldo Siap Tarik.');
+    }
+
     public function uploadKyc(Request $request)
     {
         $request->validate([
@@ -306,6 +381,7 @@ class VendorController extends Controller
             abort(403, 'Akses khusus Mitra CamHub.');
         }
 
+        // Cek status KYC wajib Disetujui sebelum tarik dana
         if (Schema::hasTable('kyc_submissions') && Schema::hasColumn('kyc_submissions', 'user_id')) {
             $latestKyc = KycSubmission::where('user_id', $user->id)->latest()->first();
             $status = strtolower(trim($latestKyc->status ?? ''));
@@ -316,6 +392,70 @@ class VendorController extends Controller
             }
         }
 
-        return redirect()->route('vendor.dashboard')->with('success', 'Permintaan pencairan saldo Rekber berhasil dicatat dan sedang diproses.');
+        // Hitung ulang saldo siap tarik aktual agar sinkron dengan dashboard
+        [, $bookings] = $this->getVendorProductsAndBookings($user);
+        $completedTotal = 0;
+        foreach ($bookings as $b) {
+            $st = strtolower((string) ($b->status ?? ''));
+            if (str_contains($st, 'selesai') || $st === 'completed') {
+                $completedTotal += (float) ($b->total ?? $b->total_price ?? 0);
+            }
+        }
+
+        $alreadyWithdrawn = Schema::hasTable('escrow_withdrawals')
+            ? (float) DB::table('escrow_withdrawals')->where('user_id', $user->id)->sum('amount')
+            : 0;
+
+        $realAvailable = max(0, $completedTotal - $alreadyWithdrawn);
+
+        if ($realAvailable < 10000) {
+            return redirect()->route('vendor.dashboard')->withErrors([
+                'withdraw' => 'Saldo Siap Tarik belum mencukupi (minimal penarikan Rp 10.000).',
+            ]);
+        }
+
+        // Jika dikirim dari form detail rekening, validasi; jika klik cepat tombol header, cairkan penuh
+        $hasDetailForm = $request->filled('amount') || $request->filled('bank_name');
+        if ($hasDetailForm) {
+            $request->validate([
+                'bank_name'      => ['required', 'string', 'max:60'],
+                'account_number' => ['required', 'string', 'max:50'],
+                'account_holder' => ['required', 'string', 'max:120'],
+                'amount'         => ['required', 'numeric', 'min:10000'],
+            ]);
+            $withdrawAmount = (int) $request->input('amount');
+            $bankName       = $request->input('bank_name');
+            $accountNumber  = $request->input('account_number');
+            $accountHolder  = $request->input('account_holder');
+        } else {
+            $withdrawAmount = (int) $realAvailable;
+            $bankName       = 'Transfer Rekening Mitra';
+            $accountNumber  = $user->phone ?? '-';
+            $accountHolder  = $user->name;
+        }
+
+        if ($withdrawAmount > $realAvailable) {
+            return redirect()->route('vendor.dashboard')->withErrors([
+                'withdraw' => 'Saldo Siap Tarik tidak mencukupi. Maksimal penarikan: Rp ' . number_format($realAvailable, 0, ',', '.'),
+            ]);
+        }
+
+        if (Schema::hasTable('escrow_withdrawals')) {
+            DB::table('escrow_withdrawals')->insert([
+                'user_id'        => $user->id,
+                'amount'         => $withdrawAmount,
+                'bank_name'      => $bankName,
+                'account_number' => $accountNumber,
+                'account_holder' => $accountHolder,
+                'status'         => 'Berhasil Dicairkan',
+                'created_at'     => now(),
+                'updated_at'     => now(),
+            ]);
+        }
+
+        return redirect()->route('vendor.dashboard')->with(
+            'success',
+            'Penarikan saldo Rekber Rp ' . number_format($withdrawAmount, 0, ',', '.') . ' ke ' . $bankName . ' (' . $accountNumber . ') berhasil diproses!'
+        );
     }
 }
